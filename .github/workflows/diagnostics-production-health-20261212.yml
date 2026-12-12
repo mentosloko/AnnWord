@@ -1,4 +1,4 @@
-name: AnnWord recovery - backups and TLS
+name: AnnWord disaster recovery
 on:
   push:
     branches:
@@ -9,15 +9,15 @@ concurrency:
   group: annword-production-recovery
   cancel-in-progress: false
 jobs:
-  inspect:
+  recover:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 30
     steps:
       - name: Install Yandex Cloud CLI
         run: |
           curl -fsSL https://storage.yandexcloud.net/yandexcloud-yc/install.sh | bash -s -- -a
           echo "$HOME/yandex-cloud/bin" >> "$GITHUB_PATH"
-      - name: Check backup availability and certificate
+      - name: Restore newest available backup in an active zone
         env:
           YC_KEY: ${{ secrets.YC_SERVICE_ACCOUNT_KEY_JSON }}
           YC_CLOUD_ID: ${{ secrets.YC_CLOUD_ID }}
@@ -26,35 +26,101 @@ jobs:
           set -euo pipefail
           umask 077
           printf '%s' "$YC_KEY" > "$RUNNER_TEMP/yc-key.json"
-          trap 'rm -f "$RUNNER_TEMP/yc-key.json" /tmp/aw-*.json' EXIT
           yc config profile create annword-recovery >/dev/null
           yc config set service-account-key "$RUNNER_TEMP/yc-key.json"
           yc config set cloud-id "$YC_CLOUD_ID"
           yc config set folder-id "$YC_FOLDER_ID"
-          yc managed-postgresql cluster get --name annword-pg-prod --format json > /tmp/aw-db.json
-          jq '{id,name,status,health,environment,network_id,security_group_ids,config:{version:.config.version,resources:.config.resources,backup_retain_period_days:.config.backup_retain_period_days}}' /tmp/aw-db.json
-          id="$(jq -er .id /tmp/aw-db.json)"
-          echo "Hosts"
-          yc managed-postgresql host list --cluster-id "$id" --format json | jq '[.[]|{name,zone_id,subnet_id,health,role,assign_public_ip,services:[.services[]?|{type,health}]}]' || true
-          echo "Backups of original cluster"
-          yc managed-postgresql backup list --format json > /tmp/aw-backup.json
-          jq --arg id "$id" '[.[]|select(.source_cluster_id==$id)|{id,created_at,started_at,source_cluster_id,backup_type,size_bytes}]|sort_by(.created_at)|reverse' /tmp/aw-backup.json
-          echo "Operations"
-          yc managed-postgresql cluster list-operations --id "$id" --limit 30 --format json | jq '[.[]|{id,description,created_at,done,error:(.error|if .==null then null else {code,message} end)}]'
-          echo "Certificate status and validation"
-          yc certificate-manager certificate get fpq5bgm9j7lt79bn883d --full --format json | jq '{status,not_after,challenges:[.challenges[]?|{domain,type,status,dns_challenge}]}'
-          dig +short CNAME _acme-challenge.annword.ru
-          dig +short TXT _acme-challenge.annword.ru
-          echo "Restore command supported options:"
-          yc managed-postgresql cluster restore --help | head -100
-          echo "Cloud support CLI capabilities:"
-          yc --help | grep -E 'support|billing' || true
-      - name: Verify live public endpoints
-        if: always()
+          rm -f "$RUNNER_TEMP/yc-key.json"
+          # yc stores the key path, so keep a private copy for subsequent steps.
+        continue-on-error: false
+      - name: Start restore and request DNS-validated certificate
+        env:
+          YC_KEY: ${{ secrets.YC_SERVICE_ACCOUNT_KEY_JSON }}
         run: |
-          for u in https://annword.ru/ https://annword.ru/release.json https://api.annword.ru/api/health https://api.annword.ru/api/health/db; do
-            echo "Probe: $u"
-            curl -sS --connect-timeout 8 --max-time 15 -o /tmp/probe-body -w 'HTTP=%{http_code} total=%{time_total}\n' "$u" || true
-            python3 -c 'import json; d=json.load(open("/tmp/probe-body")); print({k:v for k,v in d.items() if k in ("ok","status","database","sha","errorType")})' 2>/dev/null || true
-            rm -f /tmp/probe-body
+          set -euo pipefail
+          umask 077
+          printf '%s' "$YC_KEY" > "$RUNNER_TEMP/yc-key.json"
+          trap 'rm -f "$RUNNER_TEMP/yc-key.json" /tmp/aw-*.json' EXIT
+          yc managed-postgresql cluster get --name annword-pg-prod --format json > /tmp/aw-db.json
+          id="$(jq -er .id /tmp/aw-db.json)"
+          net="$(jq -er .network_id /tmp/aw-db.json)"
+          preset="$(jq -er .config.resources.resource_preset_id /tmp/aw-db.json)"
+          disk="$(jq -er .config.resources.disk_type_id /tmp/aw-db.json)"
+          size="$(jq -er '.config.resources.disk_size|tonumber/1073741824' /tmp/aw-db.json)"
+          version="$(jq -er .config.version /tmp/aw-db.json)"
+          yc managed-postgresql backup list --format json > /tmp/aw-backup.json
+          backup="$(jq -er --arg id "$id" '[.[]|select(.source_cluster_id==$id)]|max_by(.created_at)|.id' /tmp/aw-backup.json)"
+          jq --arg b "$backup" '.[]|select(.id==$b)|{id,created_at}' /tmp/aw-backup.json
+          yc vpc subnet list --format json > /tmp/aw-subnets.json
+          jq --arg n "$net" '[.[]|select(.network_id==$n)|{id,name,zone_id}]' /tmp/aw-subnets.json
+          subnet="$(jq -er --arg n "$net" '[.[]|select(.network_id==$n and .zone_id=="ru-central1-a")]|first|.id' /tmp/aw-subnets.json)"
+          # Restore only one replacement host to limit cost; preserve the original cluster.
+          if yc managed-postgresql cluster get --name annword-pg-recovery --format json >/tmp/aw-existing.json 2>/dev/null; then
+            echo "Replacement already exists; no duplicate restore"
+            jq '{id,name,status,health}' /tmp/aw-existing.json
+          else
+            yc managed-postgresql cluster restore --backup-id "$backup" --name annword-pg-recovery --environment production --network-id "$net" --host "zone-id=ru-central1-a,subnet-id=$subnet,assign-public-ip=false" --postgresql-version "$version" --resource-preset "$preset" --disk-size "$size" --disk-type "$disk" --backup-retain-period-days 30 --deletion-protection --async --format json >/tmp/aw-restore.json
+            echo "Restore request accepted"
+            jq '{id,done,error,metadata}' /tmp/aw-restore.json
+          fi
+          oldcert=fpq5bgm9j7lt79bn883d
+          zone=dns02s279590i33ugsh7
+          record=_acme-challenge.annword.ru.
+          yc certificate-manager certificate get "$oldcert" --format json >/tmp/aw-oldcert.json
+          if jq -e '.status=="ISSUED" and (.not_after > "2026-12-12")' /tmp/aw-oldcert.json >/dev/null; then
+            echo "Original certificate already renewed"
+            exit 0
+          fi
+          if ! yc certificate-manager certificate get annword-root-dns --full --format json >/tmp/aw-cert.json 2>/dev/null; then
+            yc certificate-manager certificate request --name annword-root-dns --domains annword.ru --challenge dns --format json >/tmp/aw-request.json
+            yc certificate-manager certificate get annword-root-dns --full --format json >/tmp/aw-cert.json
+          fi
+          cid="$(jq -er .id /tmp/aw-cert.json)"
+          jq '{id,status,not_after,domains,challenges:[.challenges[]?|{domain,type,status,dns_challenge}]}' /tmp/aw-cert.json
+          jq -e '.domains==["annword.ru"]' /tmp/aw-cert.json >/dev/null
+          target="$cid.cm.yandexcloud.net."
+          yc dns zone list-records --id "$zone" --record-name "$record" --format json >/tmp/aw-records.json
+          if jq -e --arg t "$target" 'length==1 and .[0].type=="CNAME" and .[0].data==[$t]' /tmp/aw-records.json >/dev/null; then
+            echo "New certificate DNS record already correct"
+          elif jq -e --arg t "$oldcert.cm.yandexcloud.net." 'length==1 and .[0].type=="CNAME" and .[0].data==[$t]' /tmp/aw-records.json >/dev/null; then
+            yc dns zone update-records --id "$zone" --delete "$record 300 CNAME $oldcert.cm.yandexcloud.net." --add "$record 300 CNAME $target" >/dev/null
+            echo "ACME record updated to DNS-validated certificate"
+          else
+            echo "Unexpected DNS record; not changing it"
+            exit 1
+          fi
+      - name: Wait for recovery and bind certificate when issued
+        if: always()
+        env:
+          YC_KEY: ${{ secrets.YC_SERVICE_ACCOUNT_KEY_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$YC_KEY" > "$RUNNER_TEMP/yc-key.json"
+          trap 'rm -f "$RUNNER_TEMP/yc-key.json" /tmp/aw-*.json' EXIT
+          for i in $(seq 1 36); do
+            db=UNKNOWN
+            tls=UNKNOWN
+            if yc managed-postgresql cluster get annword-pg-recovery --format json >/tmp/aw-db.json 2>/dev/null; then
+              db="$(jq -r .status /tmp/aw-db.json)"
+              jq '{id,name,status,health}' /tmp/aw-db.json
+            fi
+            if yc certificate-manager certificate get annword-root-dns --format json >/tmp/aw-cert.json 2>/dev/null; then
+              tls="$(jq -r .status /tmp/aw-cert.json)"
+              if [ "$tls" = ISSUED ]; then
+                cid="$(jq -er .id /tmp/aw-cert.json)"
+                yc cdn resource get bc8rtn34qpens6hppppp --format json >/tmp/aw-cdn.json
+                if [ "$(jq -r .ssl_certificate.data.cm.id /tmp/aw-cdn.json)" != "$cid" ]; then
+                  yc cdn resource update bc8rtn34qpens6hppppp --cert-manager-ssl-cert-id "$cid" >/dev/null
+                  echo "New certificate attached to existing CDN"
+                fi
+              fi
+            fi
+            code="$(curl -sS --connect-timeout 5 --max-time 10 -o /dev/null -w '%{http_code}' https://annword.ru/ || true)"
+            echo "Attempt $i: DB=$db TLS=$tls site=$code"
+            if [ "$db" = RUNNING ] && [ "$code" = 200 ]; then break; fi
+            if [ "$db" = ERROR ]; then exit 1; fi
+            sleep 25
           done
+          test "$db" = RUNNING
+          test "$code" = 200
