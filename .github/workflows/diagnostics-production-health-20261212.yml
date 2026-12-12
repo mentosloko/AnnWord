@@ -1,81 +1,80 @@
-name: AnnWord read-only production diagnostics
+name: AnnWord production recovery
 on:
   push:
     branches:
       - diagnostics/production-health-20261212
 permissions:
   contents: read
+concurrency:
+  group: annword-production-recovery
+  cancel-in-progress: false
 jobs:
-  inspect:
+  recover:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
-      - name: Public HTTP probes
-        run: |
-          for u in https://annword.ru/ https://annword.ru/release.json https://api.annword.ru/api/health https://api.annword.ru/api/health/db; do
-            echo "Probe: $u"
-            curl -sS --connect-timeout 8 --max-time 15 -o /tmp/probe-body -w 'HTTP=%{http_code} total=%{time_total}\n' "$u" || true
-            python3 -c 'import json; d=json.load(open("/tmp/probe-body")); print({k:v for k,v in d.items() if k in ("ok","status","configured","latencyMs","sha","errorType") and isinstance(v,(str,bool,int,float))})' 2>/dev/null || true
-            rm -f /tmp/probe-body
-          done
-      - name: Read-only PostgreSQL connection
-        env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-        run: |
-          if [ -z "$DATABASE_URL" ]; then echo "DB secret unavailable"; exit 0; fi
-          if ! command -v psql >/dev/null; then echo "psql unavailable"; exit 0; fi
-          if PGCONNECT_TIMEOUT=10 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -Atc 'SELECT 1' >/tmp/db-out 2>/tmp/db-err; then
-            echo "Database SELECT 1: PASS"
-          else
-            echo "Database SELECT 1: FAIL"
-            for pattern in 'password authentication failed' 'connection refused' 'timeout expired' 'could not translate host name' 'certificate' 'no pg_hba.conf entry' 'database .* does not exist'; do
-              if grep -qiE "$pattern" /tmp/db-err; then echo "Database failure class: $pattern"; fi
-            done
-          fi
       - name: Install Yandex Cloud CLI
         run: |
           curl -fsSL https://storage.yandexcloud.net/yandexcloud-yc/install.sh | bash -s -- -a
           echo "$HOME/yandex-cloud/bin" >> "$GITHUB_PATH"
-      - name: Inspect cloud using existing deployment identity
+      - name: Resume existing database and inspect TLS
         env:
-          YC_SERVICE_ACCOUNT_KEY_JSON: ${{ secrets.YC_SERVICE_ACCOUNT_KEY_JSON }}
+          YC_KEY: ${{ secrets.YC_SERVICE_ACCOUNT_KEY_JSON }}
           YC_CLOUD_ID: ${{ secrets.YC_CLOUD_ID }}
           YC_FOLDER_ID: ${{ secrets.YC_FOLDER_ID }}
-          YC_SERVERLESS_CONTAINER_ID: ${{ secrets.YC_SERVERLESS_CONTAINER_ID }}
+          YC_CONTAINER: ${{ secrets.YC_SERVERLESS_CONTAINER_ID }}
         run: |
-          set -u
+          set -euo pipefail
           umask 077
-          if [ -z "$YC_SERVICE_ACCOUNT_KEY_JSON" ]; then echo "Cloud key unavailable"; exit 0; fi
-          printf '%s' "$YC_SERVICE_ACCOUNT_KEY_JSON" > "$RUNNER_TEMP/yc-key.json"
-          trap 'rm -f "$RUNNER_TEMP/yc-key.json" /tmp/yc-data.json /tmp/yc-error' EXIT
-          if ! (yc config profile create annword-diagnostics && yc config set service-account-key "$RUNNER_TEMP/yc-key.json" && yc config set cloud-id "$YC_CLOUD_ID" && yc config set folder-id "$YC_FOLDER_ID") >/dev/null 2>/tmp/yc-error; then echo "Cloud CLI configuration failed"; exit 0; fi
-          inspect() {
-            local label="$1"; shift
-            if "$@" >/tmp/yc-data.json 2>/tmp/yc-error; then
-              echo "$label: accessible"
-              python3 -c 'import json; d=json.load(open("/tmp/yc-data.json")); rows=d if isinstance(d,list) else [d]; print([{k:r[k] for k in ("status","health","created_at","updated_at","active") if k in r and isinstance(r[k],(str,bool,int,float))} for r in rows if isinstance(r,dict)])'
+          printf '%s' "$YC_KEY" > "$RUNNER_TEMP/yc-key.json"
+          trap 'rm -f "$RUNNER_TEMP/yc-key.json" /tmp/aw-*.json' EXIT
+          yc config profile create annword-recovery >/dev/null
+          yc config set service-account-key "$RUNNER_TEMP/yc-key.json"
+          yc config set cloud-id "$YC_CLOUD_ID"
+          yc config set folder-id "$YC_FOLDER_ID"
+          yc managed-postgresql cluster list --format json > /tmp/aw-db.json
+          jq '[.[]|{name,status,health}]' /tmp/aw-db.json
+          # Never start an ambiguous cluster.
+          ID="$(jq -er 'if length == 1 then .[0].id else error("ambiguous cluster") end' /tmp/aw-db.json)"
+          STATUS="$(jq -r '.[0].status' /tmp/aw-db.json)"
+          if [ "$STATUS" = STOPPED ]; then
+            echo "Resuming existing PostgreSQL cluster"
+            if yc managed-postgresql cluster start --id "$ID" --async --format json >/tmp/aw-op.json; then
+              echo "DB start request accepted"
             else
-              echo "$label: failed"
-              for pattern in 'PermissionDenied|permission denied' 'Unauthenticated|unauthorized' 'NotFound|not found' 'DeadlineExceeded|timeout' 'billing|suspended|blocked' 'unknown flag|unknown command'; do
-                if grep -qiE "$pattern" /tmp/yc-error; then echo "Cloud failure class: $pattern"; fi
-              done
+              echo "DB start request FAILED"
             fi
-          }
-          inspect folder yc resource-manager folder get "$YC_FOLDER_ID" --format json
-          inspect container yc serverless container get "$YC_SERVERLESS_CONTAINER_ID" --format json
-          inspect revisions yc serverless container revision list --container-id "$YC_SERVERLESS_CONTAINER_ID" --limit 5 --format json
-          inspect postgres yc managed-postgresql cluster list --format json
-          inspect gateways yc serverless api-gateway list --format json
-          inspect cdn yc cdn resource list --format json
-          if yc logging read --folder-id "$YC_FOLDER_ID" --resource-ids "$YC_SERVERLESS_CONTAINER_ID" --since 24h --limit 100 --format json >/tmp/yc-data.json 2>/tmp/yc-error; then
-            python3 - <<'PY'
-          import json
-          s=json.dumps(json.load(open("/tmp/yc-data.json"))).lower()
-          print("Recent cloud logs: read succeeded")
-          for p in ["econnrefused","enotfound","econnreset","etimedout","password authentication failed","certificate","out of memory","startup failed","usercodeerror","cannot find module","permission denied","connection timeout","database is not configured","billing"]:
-              n=s.count(p)
-              if n: print(p, n)
-          PY
           else
-            echo "Cloud log read failed (permission or CLI compatibility)"
+            echo "DB status before recovery: $STATUS"
           fi
+          echo "Certificate inventory"
+          if yc certificate-manager certificate list --format json >/tmp/aw-cert.json; then
+            jq '[.[]|{id,name,type,status,domains,not_after}]' /tmp/aw-cert.json
+            for cid in $(jq -r '.[].id' /tmp/aw-cert.json); do
+              yc certificate-manager certificate get --id "$cid" --format json >/tmp/aw-cert-get.json && jq '{id,name,type,status,domains,not_after,challenges:[.challenges[]?|{domain,type,status,dns_challenge}]}' /tmp/aw-cert-get.json || true
+            done
+          fi
+          echo "CDN certificate binding"
+          yc cdn resource list --format json >/tmp/aw-cdn.json && jq '[.[]|{id,cname,active,ssl_certificate}]' /tmp/aw-cdn.json || true
+          echo "DNS zones"
+          yc dns zone list --format json >/tmp/aw-dns.json && jq '[.[]|{id,name,zone,public_visibility}]' /tmp/aw-dns.json || true
+          echo "Gateway certificates"
+          yc serverless api-gateway list --format json >/tmp/aw-gw.json && jq '[.[]|{id,name,status,attached_domains}]' /tmp/aw-gw.json || true
+          echo "Public DNS challenge records"
+          for domain in annword.ru www.annword.ru api.annword.ru; do
+            echo "$domain"
+            dig +short CNAME "_acme-challenge.$domain" || true
+            dig +short TXT "_acme-challenge.$domain" || true
+            timeout 8 openssl s_client -connect "$domain:443" -servername "$domain" </dev/null 2>/dev/null | openssl x509 -noout -issuer -dates || true
+          done
+          echo "Database status after start"
+          yc managed-postgresql cluster get --id "$ID" --format json | jq '{status,health}' || true
+      - name: Verify public endpoints
+        if: always()
+        run: |
+          for u in https://annword.ru/ https://annword.ru/release.json https://api.annword.ru/api/health https://api.annword.ru/api/health/db; do
+            echo "Probe: $u"
+            curl -sS --connect-timeout 8 --max-time 15 -o /tmp/probe-body -w 'HTTP=%{http_code} total=%{time_total}\n' "$u" || true
+            python3 -c 'import json; d=json.load(open("/tmp/probe-body")); print({k:v for k,v in d.items() if k in ("ok","status","database","sha","errorType")})' 2>/dev/null || true
+            rm -f /tmp/probe-body
+          done
