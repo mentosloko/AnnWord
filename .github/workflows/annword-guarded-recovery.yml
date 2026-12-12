@@ -1,0 +1,81 @@
+name: AnnWord guarded recovery retry
+on:
+  push:
+    branches:
+      - diagnostics/production-repair-20261212
+permissions:
+  contents: read
+jobs:
+  recover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Install Yandex Cloud CLI
+        run: |
+          curl -fsSL https://storage.yandexcloud.net/yandexcloud-yc/install.sh | bash -s -- -a
+          echo "$HOME/yandex-cloud/bin" >> "$GITHUB_PATH"
+      - name: Inspect and initiate only missing recovery resources
+        env:
+          YC_KEY: ${{ secrets.YC_SERVICE_ACCOUNT_KEY_JSON }}
+          YC_CLOUD_ID: ${{ secrets.YC_CLOUD_ID }}
+          YC_FOLDER_ID: ${{ secrets.YC_FOLDER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s' "$YC_KEY" > "$RUNNER_TEMP/yc-key.json"
+          trap 'rm -f "$RUNNER_TEMP/yc-key.json" /tmp/aw-*.json' EXIT
+          yc config profile create annword-recovery >/dev/null
+          yc config set service-account-key "$RUNNER_TEMP/yc-key.json"
+          yc config set cloud-id "$YC_CLOUD_ID"
+          yc config set folder-id "$YC_FOLDER_ID"
+          yc managed-postgresql cluster list --format json >/tmp/aw-clusters.json
+          jq '[.[]|{id,name,status,health}]' /tmp/aw-clusters.json
+          if jq -e 'any(.[];.name=="annword-pg-recovery")' /tmp/aw-clusters.json >/dev/null; then
+            echo "Existing replacement found; not creating another"
+          else
+            yc vpc subnet list --format json >/tmp/aw-subnets.json
+            net=enpqkrkg3bga46p1q6cn
+            jq --arg n "$net" '[.[]|select(.network_id==$n)|{id,name,zone_id}]' /tmp/aw-subnets.json
+            subnet="$(jq -r --arg n "$net" '[.[]|select(.network_id==$n and (.zone_id=="ru-central1-a" or .zone_id=="ru-central1-d" or .zone_id=="ru-central1-f"))]|sort_by(.zone_id)|first|.id // empty' /tmp/aw-subnets.json)"
+            az="$(jq -r --arg s "$subnet" '.[]|select(.id==$s)|.zone_id' /tmp/aw-subnets.json)"
+            if [ -n "$subnet" ]; then
+              echo "Restoring latest backup into $az"
+              if yc managed-postgresql cluster restore --backup-id c9qh3ll3emn7s5vrssob:mdboip7infe6stp3r0ah --name annword-pg-recovery --environment production --network-id "$net" --host "zone-id=$az,subnet-id=$subnet,assign-public-ip=false" --postgresql-version 17 --resource-preset b1.medium --disk-size 10 --disk-type network-ssd --backup-retain-period-days 30 --deletion-protection --async --format json >/tmp/aw-restore.json; then
+                jq '{id,done,error,metadata}' /tmp/aw-restore.json
+              else
+                echo "Restore request failed; inspect error above"
+              fi
+            else
+              echo "No eligible subnet in original network; not creating one without inspection"
+            fi
+          fi
+          oldcert=fpq5bgm9j7lt79bn883d
+          zone=dns02s279590i33ugsh7
+          record=_acme-challenge.annword.ru.
+          yc certificate-manager certificate get "$oldcert" --format json >/tmp/aw-oldcert.json
+          if jq -e '.status=="ISSUED" and (.not_after > "2026-12-12")' /tmp/aw-oldcert.json >/dev/null; then
+            echo "Original certificate already renewed"
+            exit 0
+          fi
+          if ! yc certificate-manager certificate get annword-root-dns --full --format json >/tmp/aw-cert.json 2>/dev/null; then
+            yc certificate-manager certificate request --name annword-root-dns --domains annword.ru --challenge dns --format json >/tmp/aw-request.json
+            yc certificate-manager certificate get annword-root-dns --full --format json >/tmp/aw-cert.json
+          fi
+          cid="$(jq -er .id /tmp/aw-cert.json)"
+          jq '{id,status,not_after,domains,challenges:[.challenges[]?|{domain,type,status,dns_challenge}]}' /tmp/aw-cert.json
+          jq -e '.domains==["annword.ru"]' /tmp/aw-cert.json >/dev/null
+          target="$cid.cm.yandexcloud.net."
+          yc dns zone list-records --id "$zone" --record-name "$record" --format json >/tmp/aw-records.json
+          if jq -e --arg t "$target" 'length==1 and .[0].type=="CNAME" and .[0].data==[$t]' /tmp/aw-records.json >/dev/null; then
+            echo "New ACME record already correct"
+          elif jq -e --arg t "$oldcert.cm.yandexcloud.net." 'length==1 and .[0].type=="CNAME" and .[0].data==[$t]' /tmp/aw-records.json >/dev/null; then
+            yc dns zone replace-records --id "$zone" --record "$record 300 CNAME $target" >/dev/null
+            echo "ACME record replaced"
+          else
+            echo "Unexpected records; no modification"
+            exit 1
+          fi
+          if jq -e '.status=="ISSUED"' /tmp/aw-cert.json >/dev/null; then
+            yc cdn resource update bc8rtn34qpens6hppppp --cert-manager-ssl-cert-id "$cid" >/dev/null
+            echo "Certificate attached"
+          fi
