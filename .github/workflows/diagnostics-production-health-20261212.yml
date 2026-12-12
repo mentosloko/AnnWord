@@ -1,4 +1,4 @@
-name: AnnWord production recovery - DNS and verification
+name: AnnWord recovery - backups and TLS
 on:
   push:
     branches:
@@ -9,7 +9,7 @@ concurrency:
   group: annword-production-recovery
   cancel-in-progress: false
 jobs:
-  recover:
+  inspect:
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -17,72 +17,39 @@ jobs:
         run: |
           curl -fsSL https://storage.yandexcloud.net/yandexcloud-yc/install.sh | bash -s -- -a
           echo "$HOME/yandex-cloud/bin" >> "$GITHUB_PATH"
-      - name: Restore DNS validation and verify database operation
+      - name: Check backup availability and certificate
         env:
           YC_KEY: ${{ secrets.YC_SERVICE_ACCOUNT_KEY_JSON }}
           YC_CLOUD_ID: ${{ secrets.YC_CLOUD_ID }}
           YC_FOLDER_ID: ${{ secrets.YC_FOLDER_ID }}
-          YC_CONTAINER: ${{ secrets.YC_SERVERLESS_CONTAINER_ID }}
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
         run: |
           set -euo pipefail
           umask 077
           printf '%s' "$YC_KEY" > "$RUNNER_TEMP/yc-key.json"
-          trap 'rm -f "$RUNNER_TEMP/yc-key.json" /tmp/aw-*.json /tmp/aw-db-err' EXIT
+          trap 'rm -f "$RUNNER_TEMP/yc-key.json" /tmp/aw-*.json' EXIT
           yc config profile create annword-recovery >/dev/null
           yc config set service-account-key "$RUNNER_TEMP/yc-key.json"
           yc config set cloud-id "$YC_CLOUD_ID"
           yc config set folder-id "$YC_FOLDER_ID"
-          zone=dns02s279590i33ugsh7
-          cert=fpq5bgm9j7lt79bn883d
-          record=_acme-challenge.annword.ru.
-          target="$cert.cm.yandexcloud.net."
-          yc certificate-manager certificate get --id "$cert" --format json > /tmp/aw-cert.json
-          jq -e '.type=="MANAGED" and (.domains==["annword.ru"])' /tmp/aw-cert.json >/dev/null
-          yc dns zone get --id "$zone" --format json | jq -e '.zone=="annword.ru." and .public_visibility!=null' >/dev/null
-          echo "Authoritative nameservers:"
-          dig +short NS annword.ru
-          yc dns zone list-records --id "$zone" --record-name "$record" --format json >/tmp/aw-records.json
-          echo "Existing ACME records:"
-          jq '[.[]|{name,type,data}]' /tmp/aw-records.json
-          if jq -e 'length==0' /tmp/aw-records.json >/dev/null; then
-            yc dns zone add-records --id "$zone" --record "$record 300 CNAME $target" >/dev/null
-            echo "Missing ACME CNAME restored"
-          elif jq -e --arg t "$target" 'length==1 and .[0].type=="CNAME" and .[0].data==[$t]' /tmp/aw-records.json >/dev/null; then
-            echo "Correct ACME CNAME already exists"
-          else
-            echo "Conflicting ACME records: no automatic modification"
-          fi
-          echo "Public DNS validation:"
-          for ns in $(dig +short NS annword.ru); do
-            echo "$ns"
-            dig +short @"$ns" CNAME "$record" || true
-          done
-          echo "Certificate state:"
-          yc certificate-manager certificate get --id "$cert" --format json | jq '{status,not_after,challenges:[.challenges[]?|{domain,type,status,dns_challenge}]}'
-          echo "DB cluster and start operation:"
-          yc managed-postgresql cluster get --name annword-pg-prod --format json | jq '{name,status,health}'
-          yc managed-postgresql cluster list-operations --name annword-pg-prod --limit 8 --format json | jq '[.[]|{description,created_at,done,error:(.error|if .==null then null else {code,message} end)}]' || true
-          echo "DB hosts:"
-          yc managed-postgresql host list --cluster-name annword-pg-prod --format json | jq '[.[]|{health,role}]' || true
-          echo "Backup inventory:"
-          yc managed-postgresql backup list --cluster-name annword-pg-prod --format json | jq '{count:length,latest:([.[].created_at]|max)}' || true
-          if command -v psql >/dev/null && [ -n "$DATABASE_URL" ]; then
-            if PGCONNECT_TIMEOUT=8 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -Atc 'SELECT 1' >/dev/null 2>/tmp/aw-db-err; then
-              echo "DB SQL connection PASS"
-              PGCONNECT_TIMEOUT=8 psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -Atc "SELECT 'app_users',count(*) FROM app_users" 2>/tmp/aw-db-err || true
-            else
-              echo "DB SQL connection FAIL"
-              for p in 'could not translate host name' 'timeout expired' 'connection refused' 'password authentication failed'; do grep -qi "$p" /tmp/aw-db-err && echo "DB failure: $p" || true; done
-            fi
-          fi
-          echo "Container log error categories:"
-          if yc logging read --group-name default --resource-ids "$YC_CONTAINER" --since 2h --limit 100 --format json >/tmp/aw-logs.json 2>/dev/null; then
-            python3 -c 'import json; s=json.dumps(json.load(open("/tmp/aw-logs.json"))).lower(); print({p:s.count(p) for p in ["enotfound","econnrefused","etimedout","migration","startup failed","password authentication failed","usercodeerror","certificate","out of memory"] if p in s})'
-          else
-            echo "Cloud log access unavailable"
-          fi
-      - name: Verify public endpoints
+          yc managed-postgresql cluster get --name annword-pg-prod --format json > /tmp/aw-db.json
+          jq '{id,name,status,health,environment,network_id,security_group_ids,config:{version:.config.version,resources:.config.resources,backup_retain_period_days:.config.backup_retain_period_days}}' /tmp/aw-db.json
+          id="$(jq -er .id /tmp/aw-db.json)"
+          echo "Hosts"
+          yc managed-postgresql host list --cluster-id "$id" --format json | jq '[.[]|{name,zone_id,subnet_id,health,role,assign_public_ip,services:[.services[]?|{type,health}]}]' || true
+          echo "Backups of original cluster"
+          yc managed-postgresql backup list --format json > /tmp/aw-backup.json
+          jq --arg id "$id" '[.[]|select(.source_cluster_id==$id)|{id,created_at,started_at,source_cluster_id,backup_type,size_bytes}]|sort_by(.created_at)|reverse' /tmp/aw-backup.json
+          echo "Operations"
+          yc managed-postgresql cluster list-operations --id "$id" --limit 30 --format json | jq '[.[]|{id,description,created_at,done,error:(.error|if .==null then null else {code,message} end)}]'
+          echo "Certificate status and validation"
+          yc certificate-manager certificate get fpq5bgm9j7lt79bn883d --full --format json | jq '{status,not_after,challenges:[.challenges[]?|{domain,type,status,dns_challenge}]}'
+          dig +short CNAME _acme-challenge.annword.ru
+          dig +short TXT _acme-challenge.annword.ru
+          echo "Restore command supported options:"
+          yc managed-postgresql cluster restore --help | head -100
+          echo "Cloud support CLI capabilities:"
+          yc --help | grep -E 'support|billing' || true
+      - name: Verify live public endpoints
         if: always()
         run: |
           for u in https://annword.ru/ https://annword.ru/release.json https://api.annword.ru/api/health https://api.annword.ru/api/health/db; do
