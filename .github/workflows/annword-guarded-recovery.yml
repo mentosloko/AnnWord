@@ -35,7 +35,7 @@ jobs:
           old=fpq5bgm9j7lt79bn883d.cm.yandexcloud.net.
           current="$(dig +short CNAME "$record" @ns1.yandexcloud.net)"
           if [ "$current" = "$old" ]; then
-            yc dns zone replace-records --id "$zone" --record "$record 300 CNAME $target" >/dev/null || echo "DNS replacement failed"
+            yc dns zone update-records --id "$zone" --delete "$record 300 CNAME $old" --add "$record 300 CNAME $target" >/dev/null || echo "DNS replacement failed"
           fi
           dig +short CNAME "$record" @ns1.yandexcloud.net
           dig +short CNAME "$record" @ns2.yandexcloud.net
@@ -44,7 +44,7 @@ jobs:
           jq -e '.status=="RUNNING" and .health=="ALIVE"' /tmp/aw-db.json >/dev/null
           yc managed-postgresql host list --cluster-id c9qiekb14o0dtk39jkql --format json | jq '[.[]|{name,role,health,assign_public_ip}]'
           yc serverless container revision list --container-id "$CID" --limit 1 --format json >/tmp/aw-rev.json
-          jq '.[0]|{id,status,image:{url:.image.image_url},resources,execution_timeout,concurrency,service_account_id,connectivity,provision_policy,env_keys:(.environment|keys),secrets_count:(.secrets//[]|length)}' /tmp/aw-rev.json
+          jq '.[0]|{id,status,top_keys:keys,image_keys:(.image//{}|keys),resources,execution_timeout,concurrency,service_account_id,connectivity,provision_policy,env_keys:(.environment//.image.environment//{}|keys),secrets_count:(.secrets//[]|length)}' /tmp/aw-rev.json
           yc serverless container revision deploy --help >/tmp/aw-help.json
           python3 - <<'PY'
           import json,os,subprocess,urllib.parse
@@ -52,7 +52,8 @@ jobs:
           db=json.load(open('/tmp/aw-db.json'))
           assert r['connectivity']['network_id']==db['network_id'], 'Network mismatch'
           assert not r.get('secrets'), 'Revision has secret references; preserve before deploy'
-          e=r['environment'].copy()
+          e=(r.get('environment') or r.get('image',{}).get('environment') or {}).copy()
+          assert 'DATABASE_URL' in e, 'No existing database environment; inspect deployment source'
           u=urllib.parse.urlsplit(e['DATABASE_URL'])
           host='c-c9qiekb14o0dtk39jkql.rw.mdb.yandexcloud.net'
           if u.hostname==host:
@@ -62,7 +63,7 @@ jobs:
           netloc=u.netloc.replace(u.hostname,host,1)
           e['DATABASE_URL']=urllib.parse.urlunsplit(u._replace(netloc=netloc))
           res=r['resources']
-          args=['yc','serverless','container','revision','deploy','--container-id',os.environ['CID'],'--image',r['image']['image_url'],'--service-account-id',r['service_account_id'],'--network-id',db['network_id'],'--cores',str(res['cores']),'--memory',str(int(res['memory'])//1048576)+'M','--execution-timeout',r['execution_timeout'],'--concurrency',str(r['concurrency']),'--min-instances',str(r.get('provision_policy',{}).get('min_instances',0))]
+          args=['yc','serverless','container','revision','deploy','--container-id',os.environ['CID'],'--image',r['image']['image_url'],'--service-account-id',r['service_account_id'],'--network-id',db['network_id'],'--cores',str(res['cores']),'--memory',str(int(res['memory'])//1048576)+'M','--execution-timeout',r['execution_timeout'],'--concurrency',str(r['concurrency']),'--min-instances',str((r.get('provision_policy') or {}).get('min_instances',0))]
           for k,v in e.items(): args.extend(['--environment',k+'='+v])
           p=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
           print('Revision deployment exit code:',p.returncode)
